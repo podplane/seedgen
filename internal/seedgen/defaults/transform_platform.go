@@ -5,10 +5,12 @@
 package defaults
 
 import (
+	"encoding/json"
 	"strings"
 
 	"github.com/podplane/seedgen/pkg/pipeline"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
@@ -30,9 +32,14 @@ var AgenticTransforms = append(append(pipeline.Transforms{}, Transforms...),
 // PlatformTransforms also removes agentic reconciliation and aggregated permissions.
 var PlatformTransforms = platformTransforms()
 
+// platformTransforms removes agentic configuration from shared platform records.
 func platformTransforms() pipeline.Transforms {
 	out := append(pipeline.Transforms{}, AgenticTransforms...)
-	out = append(out, pipeline.KeyTransform{Key: "/registry/helm.toolkit.fluxcd.io/helmreleases/platform-components/platform-components", JSONTransforms: []pipeline.JSONTransform{removeAgenticValues}})
+	out = append(out,
+		pipeline.KeyTransform{Key: "/registry/helm.toolkit.fluxcd.io/helmreleases/platform-components/platform-components", JSONTransforms: []pipeline.JSONTransform{removeAgenticValues}},
+		pipeline.KeyTransform{Key: "/registry/helm.toolkit.fluxcd.io/helmreleases/platform-podplane-operator/podplane-operator", JSONTransforms: []pipeline.JSONTransform{removeAgenticOperatorTrustTargets}},
+		pipeline.KeyTransform{Key: "/registry/configmaps/platform-podplane-operator/platform-podplane-operator-config", JSONTransforms: []pipeline.JSONTransform{removeAgenticTrustConfigMap}, ProtobufTransforms: []pipeline.ProtobufTransform{removeAgenticTrustConfigMapObject}},
+	)
 	for _, name := range []string{"admin", "edit", "view"} {
 		out = append(out, pipeline.KeyTransform{Key: "/registry/clusterroles/" + name, JSONTransforms: []pipeline.JSONTransform{removeAgenticRules}, ProtobufTransforms: []pipeline.ProtobufTransform{removeAgenticRulesObject}})
 	}
@@ -48,7 +55,7 @@ func removeAgenticValues(obj map[string]any) bool {
 		}
 		current = next
 	}
-	changed := false
+	changed := removeAgenticTrustTargets(current, "values", "podplane-operator", "podplane", "operator", "config", "workloadCertificates", "trustBundleSync")
 	for _, section := range []string{"apps", "crds", "values"} {
 		entries, _ := current[section].(map[string]any)
 		for _, name := range []string{"agent-sandbox", "agent-sandbox-crds", "sourcegateway", "sourcegateway-crds", "agent-router", "agent-router-crds"} {
@@ -57,6 +64,69 @@ func removeAgenticValues(obj map[string]any) bool {
 				changed = true
 			}
 		}
+	}
+	return changed
+}
+
+// removeAgenticOperatorTrustTargets cleans the child operator HelmRelease values.
+func removeAgenticOperatorTrustTargets(obj map[string]any) bool {
+	return removeAgenticTrustTargets(obj, "spec", "values", "podplane", "operator", "config", "workloadCertificates", "trustBundleSync")
+}
+
+// removeAgenticTrustTargets removes destinations in the agentic namespaces
+// omitted from platform seeds without changing other targets or creation policy.
+func removeAgenticTrustTargets(obj map[string]any, path ...string) bool {
+	for _, key := range path {
+		obj, _ = obj[key].(map[string]any)
+	}
+	resources, _ := obj["resources"].([]any)
+	kept := make([]any, 0, len(resources))
+	for _, resource := range resources {
+		target, _ := resource.(map[string]any)
+		switch target["namespace"] {
+		case "platform-agent-router", "platform-sourcegateway", "platform-agent-sandbox":
+			continue
+		}
+		kept = append(kept, resource)
+	}
+	if len(kept) == len(resources) {
+		return false
+	}
+	obj["resources"] = kept
+	return true
+}
+
+// platformTrustConfig cleans the operator's embedded JSON configuration.
+func platformTrustConfig(value string) (string, bool) {
+	var config map[string]any
+	if err := json.Unmarshal([]byte(value), &config); err != nil {
+		return value, false
+	}
+	if !removeAgenticTrustTargets(config, "certificates", "trust_bundle_sync") {
+		return value, false
+	}
+	// The object came from JSON and contains only JSON-compatible values.
+	data, _ := json.Marshal(config)
+	return string(data), true
+}
+
+// removeAgenticTrustConfigMap cleans rendered operator config stored as JSON.
+func removeAgenticTrustConfigMap(obj map[string]any) bool {
+	data, _ := obj["data"].(map[string]any)
+	value, _ := data["config.json"].(string)
+	updated, changed := platformTrustConfig(value)
+	if changed {
+		data["config.json"] = updated
+	}
+	return changed
+}
+
+// removeAgenticTrustConfigMapObject cleans protobuf-decoded operator config.
+func removeAgenticTrustConfigMapObject(obj runtime.Object) bool {
+	configMap := obj.(*corev1.ConfigMap)
+	updated, changed := platformTrustConfig(configMap.Data["config.json"])
+	if changed {
+		configMap.Data["config.json"] = updated
 	}
 	return changed
 }

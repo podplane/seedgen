@@ -95,7 +95,9 @@ live at the defaults root, while profile rules live under `minimal/`, `platform/
   Gateway controller Deployment to zero for bootstrap. Platform removes agentic
   app/CRD/value overrides from the parent platform-components HelmRelease
   (chart defaults disable these addons) and agentic permissions from aggregated
-  admin/edit/view roles, retaining other platform overrides.
+  admin/edit/view roles, retaining other platform overrides. It also removes
+  trust-bundle sync targets in the three agentic namespaces from operator values
+  and runtime config, and drops operator Helm history so it cannot restore them.
 
 Minimal also has a few minimal-only transforms for records shared with
 platform/agentic: reset the `platform-components` HelmRelease values, clear stale

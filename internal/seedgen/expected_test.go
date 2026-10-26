@@ -22,8 +22,15 @@ func TestCheckExpectedPlatformProfiles(t *testing.T) {
 			t.Fatal(err)
 		}
 		if profile == "platform" {
-			if err := CheckExpected("agentic", records); err == nil || !strings.Contains(err.Error(), "agent-sandbox-crds") || !strings.Contains(err.Error(), "platform-agent-sandbox/agent-sandbox") {
-				t.Fatalf("agentic should require Sandbox: %v", err)
+			err := CheckExpected("agentic", records)
+			for _, key := range []string{
+				"agent-sandbox-crds", "platform-agent-sandbox/agent-sandbox",
+				"/registry/validatingadmissionpolicies/platform-agent-router-routes-vap",
+				"/registry/validatingadmissionpolicybindings/platform-agent-router-routes-vapb",
+			} {
+				if err == nil || !strings.Contains(err.Error(), key) {
+					t.Errorf("agentic should require %s: %v", key, err)
+				}
 			}
 		}
 		// Every required record is individually guarded, including runtime policy.

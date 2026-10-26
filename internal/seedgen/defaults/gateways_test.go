@@ -6,6 +6,7 @@ package defaults
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/podplane/seedgen/internal/seedgen"
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 )
 
@@ -40,6 +42,12 @@ func TestGatewayProfiles(t *testing.T) {
 			"/registry/secrets.podplane.dev/secretproviderbindings/platform-sourcegateway/sourcegateway",
 			"/registry/configmaps/platform-sourcegateway/sourcegateway",
 			"/registry/networkpolicies/platform-sourcegateway/sourcegateway-ingress",
+			"/registry/networkpolicies/platform-agent-router/platform-agent-router-controller",
+			"/registry/networkpolicies/platform-agent-router/platform-agent-router-proxy",
+			"/registry/mutatingadmissionpolicies/platform-agent-router-mcp-loopback-map",
+			"/registry/mutatingadmissionpolicybindings/platform-agent-router-mcp-loopback-mapb",
+			"/registry/validatingadmissionpolicies/platform-agent-router-routes-vap",
+			"/registry/validatingadmissionpolicybindings/platform-agent-router-routes-vapb",
 		} {
 			if got := inc.Matches(key) && !exc.Matches(key); got != (profile == "agentic") {
 				t.Errorf("%s: %s kept=%v", profile, key, got)
@@ -50,6 +58,8 @@ func TestGatewayProfiles(t *testing.T) {
 			"/registry/sourcegateway.dev/objectstoragebuckets/platform-sourcegateway/user",
 			"/registry/agentgateway.dev/agentgatewaybackends/platform-agentgateway/user",
 			"/registry/secrets/platform-agent-router/ca",
+			"/registry/secrets/platform-agent-router/workload-ca",
+			"/registry/configmaps/platform-agent-router/workload-ca",
 			"/registry/secrets/platform-agent-router/sh.helm.release.v1.agent-router.v1",
 			"/registry/gateway.networking.k8s.io/gatewayclasses/agentgateway",
 			"/registry/agentgateway.dev/agentgatewayparameters/platform-agentgateway/agentgateway",
@@ -61,6 +71,10 @@ func TestGatewayProfiles(t *testing.T) {
 			if inc.Matches(key) && !exc.Matches(key) {
 				t.Errorf("%s leaks %s", profile, key)
 			}
+		}
+		operatorHistory := "/registry/secrets/platform-podplane-operator/sh.helm.release.v1.platform-podplane-operator.v1"
+		if got := inc.Matches(operatorHistory) && !exc.Matches(operatorHistory); got != (profile == "agentic") {
+			t.Errorf("%s: operator Helm history kept=%v", profile, got)
 		}
 		for _, name := range []string{"aigatewayroutes", "aiservicebackends", "backendsecuritypolicies", "gatewayconfigs", "mcproutes", "quotapolicies"} {
 			key := "/registry/apiextensions.k8s.io/customresourcedefinitions/" + name + ".aigateway.envoyproxy.io"
@@ -175,6 +189,96 @@ func TestAgentRouterSeedValues(t *testing.T) {
 		}
 		if len(out) != 1 || out[0].Revision != 1 || strings.Contains(string(out[0].Value), "captured-") || !strings.Contains(string(out[0].Value), "90000") || !strings.Contains(string(out[0].Value), "100000") {
 			t.Fatalf("session seed leaked or non-secret configuration lost: %#v", out)
+		}
+	}
+}
+
+// TestPlatformTrustSync removes destinations in excluded agentic namespaces from
+// both Helm values and rendered operator config, preserving other settings.
+func TestPlatformTrustSync(t *testing.T) {
+	for _, profile := range []string{"platform", "agentic"} {
+		for _, runtimeConfig := range []bool{false, true} {
+			for _, keepTarget := range []bool{false, true} {
+				syncKey, createKey := "trustBundleSync", "createIfMissing"
+				if runtimeConfig {
+					syncKey, createKey = "trust_bundle_sync", "create_if_missing"
+				}
+				keep := map[string]any{"kind": "ConfigMap", "namespace": "platform-envoy-gateway", "name": "roots", "key": "ca.crt", createKey: false}
+				resources := []any{
+					map[string]any{"kind": "Secret", "namespace": "platform-agent-router", "name": "custom-ca", "key": "tls.crt", createKey: true},
+					map[string]any{"kind": "ConfigMap", "namespace": "platform-sourcegateway", "name": "roots", "key": "ca.crt"},
+					map[string]any{"kind": "Secret", "namespace": "platform-agent-sandbox", "name": "roots", "key": "ca.crt"},
+				}
+				if keepTarget {
+					resources = append(resources[:1], append([]any{keep}, resources[1:]...)...)
+				}
+				sync := map[string]any{createKey: true, "resources": resources}
+				config := map[string]any{"workloadCertificates": map[string]any{syncKey: sync, "caPath": "/workload/key"}}
+				objects := map[string]map[string]any{}
+				configKey := "/registry/configmaps/platform-podplane-operator/platform-podplane-operator-config"
+				if runtimeConfig {
+					config = map[string]any{"certificates": map[string]any{syncKey: sync, "ca_path": "/workload/key"}}
+					raw, err := json.Marshal(config)
+					if err != nil {
+						t.Fatal(err)
+					}
+					objects[configKey] = map[string]any{"data": map[string]any{"config.json": string(raw), "other": "preserved"}}
+					typed := &corev1.ConfigMap{Data: map[string]string{"config.json": string(raw), "other": "preserved"}}
+					Pipeline().Transforms(profile).TransformObject(configKey, typed)
+					objects[configKey+"/typed-result"] = map[string]any{"data": map[string]any{"config.json": typed.Data["config.json"], "other": typed.Data["other"]}}
+				} else {
+					operator := map[string]any{"podplane": map[string]any{"operator": map[string]any{"config": config}}}
+					objects["/registry/helm.toolkit.fluxcd.io/helmreleases/platform-podplane-operator/podplane-operator"] = map[string]any{"spec": map[string]any{"values": operator}}
+					objects["/registry/helm.toolkit.fluxcd.io/helmreleases/platform-components/platform-components"] = map[string]any{"spec": map[string]any{"values": map[string]any{"platform": map[string]any{"components": map[string]any{"values": map[string]any{"podplane-operator": operator}}}}}}
+				}
+				for key, input := range objects {
+					raw, err := json.Marshal(input)
+					if err != nil {
+						t.Fatal(err)
+					}
+					output, err := seedgen.PrepareRecordsForWrite([]*datafile.Record{{Key: []byte(key), Value: raw}}, seedgen.WriteOptions{Transforms: Pipeline().Transforms(profile)})
+					if err != nil {
+						t.Fatal(err)
+					}
+					var got map[string]any
+					if err := json.Unmarshal(output[0].Value, &got); err != nil {
+						t.Fatal(err)
+					}
+					if runtimeConfig {
+						data := got["data"].(map[string]any)
+						if data["other"] != "preserved" {
+							t.Fatal("unrelated ConfigMap data lost")
+						}
+						if err := json.Unmarshal([]byte(data["config.json"].(string)), &got); err != nil {
+							t.Fatal(err)
+						}
+						got = got["certificates"].(map[string]any)
+						if got["ca_path"] != "/workload/key" {
+							t.Fatal("workload CA path lost")
+						}
+					} else {
+						got = got["spec"].(map[string]any)["values"].(map[string]any)
+						if parent, ok := got["platform"].(map[string]any); ok {
+							got = parent["components"].(map[string]any)["values"].(map[string]any)["podplane-operator"].(map[string]any)
+						}
+						got = got["podplane"].(map[string]any)["operator"].(map[string]any)["config"].(map[string]any)["workloadCertificates"].(map[string]any)
+						if got["caPath"] != "/workload/key" {
+							t.Fatal("workload CA path lost")
+						}
+					}
+					wantResources := resources
+					if profile == "platform" {
+						wantResources = []any{}
+						if keepTarget {
+							wantResources = append(wantResources, keep)
+						}
+					}
+					want := map[string]any{createKey: true, "resources": wantResources}
+					if !reflect.DeepEqual(got[syncKey], want) {
+						t.Errorf("%s %s: sync = %#v, want %#v", profile, key, got[syncKey], want)
+					}
+				}
+			}
 		}
 	}
 }

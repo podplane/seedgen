@@ -11,6 +11,8 @@
     "/registry/secrets.podplane.dev/secretproviderbindings/platform-sourcegateway/sourcegateway",
     "/registry/configmaps/platform-sourcegateway/sourcegateway",
     "/registry/networkpolicies/platform-sourcegateway/sourcegateway-ingress",
+    "/registry/networkpolicies/platform-agent-router/platform-agent-router-controller",
+    "/registry/networkpolicies/platform-agent-router/platform-agent-router-proxy",
     "/registry/helm.toolkit.fluxcd.io/helmreleases/platform-cluster/agent-sandbox-crds",
     "/registry/helm.toolkit.fluxcd.io/helmreleases/platform-agent-sandbox/agent-sandbox"
   ],
