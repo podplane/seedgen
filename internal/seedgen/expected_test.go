@@ -56,7 +56,6 @@ func TestCheckExpectedPlatformReportsMissing(t *testing.T) {
 		"platform-envoy-gateway/envoy-gateway",
 		"platform-envoy-gateway/platform-envoy-gateway",
 		"platform-http-to-https-redirect-httproute",
-		"platform-podplane-operator/platform-podplane-operator",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("missing error did not mention %q: %s", want, msg)

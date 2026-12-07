@@ -34,7 +34,6 @@ func TestPlatformProfiles(t *testing.T) {
 		"/registry/helm.toolkit.fluxcd.io/helmreleases/platform-cluster/agent-sandbox-crds",
 		"/registry/source.toolkit.fluxcd.io/helmcharts/platform-components/platform-agent-sandbox-agent-sandbox",
 		"/registry/source.toolkit.fluxcd.io/helmcharts/platform-components/platform-cluster-agent-sandbox-crds",
-		"/registry/secrets/platform-agent-sandbox/sh.helm.release.v1.agent-sandbox.v1",
 		"/registry/secrets/platform-cluster/sh.helm.release.v1.platform-agent-sandbox-crds.v1",
 	}
 	for _, profile := range []string{"platform", "agentic"} {
@@ -138,6 +137,59 @@ func TestPlatformProfiles(t *testing.T) {
 		if err := p.CheckExpected(obsolete, nil); err == nil {
 			t.Fatalf("%s guard alias remains", obsolete)
 		}
+	}
+}
+
+// TestProfilesExcludeCapturedClusterState checks no seed profile keeps records
+// that pkg/netsyseed or the apiserver creates for the target cluster, or Helm
+// history that embeds the captured cluster's providers, OIDC issuer, image
+// mirror, or host address, while CRD Helm history is kept.
+func TestProfilesExcludeCapturedClusterState(t *testing.T) {
+	p := Pipeline()
+	excluded := []string{
+		"/registry/configmaps/platform-secrets-store-csi-provider-openbao/podplane-secrets-provider-ca-local-fakevault",
+		"/registry/configmaps/platform-secrets-store-csi-provider-vault/podplane-secrets-provider-ca-team-vault",
+		"/registry/secrets-store.csi.x-k8s.io/secretproviderclasses/platform-podplane-operator/platform-podplane-operator",
+		"/registry/secrets/platform-podplane-operator/sh.helm.release.v1.platform-podplane-operator.v1",
+		"/registry/secrets/platform-secrets-store-csi-provider-openbao/sh.helm.release.v1.platform-secrets-store-csi-provider-openbao.v1",
+		"/registry/secrets/platform-zot-registry/sh.helm.release.v1.platform-zot-registry.v1",
+		"/registry/secrets/platform-cilium/sh.helm.release.v1.platform-cilium.v2",
+		"/registry/secrets/platform-coredns/sh.helm.release.v1.platform-coredns.v2",
+		"/registry/secrets/platform-fluxcd/sh.helm.release.v1.platform-fluxcd.v2",
+		"/registry/secrets/platform-secrets-store-csi-driver/sh.helm.release.v1.platform-secrets-store-csi-driver.v1",
+		"/registry/secrets/platform-agent-sandbox/sh.helm.release.v1.agent-sandbox.v1",
+		"/registry/configmaps/kube-system/extension-apiserver-authentication",
+	}
+	kept := []string{
+		"/registry/configmaps/platform-podplane-operator/platform-podplane-operator-config",
+		"/registry/configmaps/platform-secrets-store-csi-provider-openbao/platform-secrets-store-csi-provider-openbao-csi-provider-agent-config",
+		"/registry/daemonsets/platform-secrets-store-csi-provider-openbao/platform-secrets-store-csi-provider-openbao-csi-provider",
+		"/registry/configmaps/platform-zot-registry/zot-registry-config",
+		"/registry/configmaps/platform-coredns/platform-coredns-static-records",
+		"/registry/secrets/platform-cluster/sh.helm.release.v1.platform-cilium-crds.v2",
+		"/registry/roles/kube-system/extension-apiserver-authentication-reader",
+	}
+	for _, profile := range []string{"platform", "agentic"} {
+		t.Run(profile, func(t *testing.T) {
+			include, err := p.IncludeRules(profile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exclude, err := p.ExcludeRules(profile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range excluded {
+				if include.Matches(key) && !exclude.Matches(key) {
+					t.Errorf("%s kept", key)
+				}
+			}
+			for _, key := range kept {
+				if !include.Matches(key) || exclude.Matches(key) {
+					t.Errorf("%s dropped", key)
+				}
+			}
+		})
 	}
 }
 

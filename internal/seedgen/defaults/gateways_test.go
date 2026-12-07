@@ -72,10 +72,6 @@ func TestGatewayProfiles(t *testing.T) {
 				t.Errorf("%s leaks %s", profile, key)
 			}
 		}
-		operatorHistory := "/registry/secrets/platform-podplane-operator/sh.helm.release.v1.platform-podplane-operator.v1"
-		if got := inc.Matches(operatorHistory) && !exc.Matches(operatorHistory); got != (profile == "agentic") {
-			t.Errorf("%s: operator Helm history kept=%v", profile, got)
-		}
 		for _, name := range []string{"aigatewayroutes", "aiservicebackends", "backendsecuritypolicies", "gatewayconfigs", "mcproutes", "quotapolicies"} {
 			key := "/registry/apiextensions.k8s.io/customresourcedefinitions/" + name + ".aigateway.envoyproxy.io"
 			if got := inc.Matches(key) && !exc.Matches(key); got != (profile == "agentic") {

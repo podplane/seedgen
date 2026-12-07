@@ -117,12 +117,14 @@ func PrepareRecordsForWrite(records []*datafile.Record, opts WriteOptions) ([]*d
 	out := make([]*datafile.Record, len(ordered))
 	for i, record := range ordered {
 		rev := int64(i + 1)
+		if verifier != nil {
+			// Check the captured value: transforms reset mirrored image
+			// references, which the mixed mirror check inspects.
+			verifier.Check(record.Key, record.Value)
+		}
 		value, err := transformValue(opts.Transforms, record.Key, record.Value)
 		if err != nil {
 			return nil, err
-		}
-		if verifier != nil {
-			verifier.Check(record.Key, value)
 		}
 		out[i] = &datafile.Record{
 			Revision:       rev,

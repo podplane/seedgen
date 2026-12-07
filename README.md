@@ -71,12 +71,14 @@ from the matching published name. Use `--expect none` for
 ad-hoc/custom/debug exports, or pass an explicit `--expect` with any custom
 `--name`.
 
-When `--verify-components` is set, component image refs in the seed must be
-consistent: either all matched component images use upstream refs from the
-components manifest, or all matched component images use the local registry
-mirror form such as `default-registry.local/mirror/<upstream-image>`. Mixed
-mirrored and upstream component refs usually mean the cluster was exported
+When `--verify-components` is set, component image refs captured from the
+cluster must be consistent: either all matched component images use upstream
+refs from the components manifest, or all matched component images use the
+local registry mirror form such as `default-registry.local/mirror/<upstream-image>`.
+Mixed mirrored and upstream component refs usually mean the cluster was exported
 mid-reconciliation or a component chart is missing image mirror plumbing.
+Either way, the seed itself holds upstream refs: seedgen strips the captured
+cluster's mirror, and Podplane mirrors images for each target cluster.
 
 ## Include / exclude rules
 

@@ -148,7 +148,7 @@ func (v *componentsVerifier) Err() error {
 // local component mirror or the upstream image reference directly.
 func (v *componentsVerifier) recordMatchedImage(key, image string) {
 	images := v.upstream
-	if strings.Contains(image, "/mirror/") {
+	if pipeline.UnmirrorImageRef(image) != image {
 		images = v.mirrored
 	}
 	keys := images[image]
@@ -219,10 +219,7 @@ func normalizeSeedImageRef(image string) string {
 	if image == "" {
 		return ""
 	}
-	if _, rest, ok := strings.Cut(image, "/mirror/"); ok {
-		return pipeline.NormalizeImageRef(rest)
-	}
-	return pipeline.NormalizeImageRef(image)
+	return pipeline.NormalizeImageRef(pipeline.UnmirrorImageRef(image))
 }
 
 // imageRepository returns the repository portion of image and reports whether

@@ -17,14 +17,44 @@ import (
 // registry/repository form.
 func NormalizeImageRef(value string) string {
 	value = strings.TrimSpace(value)
-	if slash := strings.Index(value, "/"); slash >= 0 {
-		first := value[:slash]
-		if strings.Contains(first, ".") || strings.Contains(first, ":") || first == "localhost" {
+	if first, _, ok := strings.Cut(value, "/"); ok {
+		if isRegistryHost(first) {
 			return value
 		}
 		return "docker.io/" + value
 	}
 	return "docker.io/library/" + value
+}
+
+// UnmirrorImageRef returns the upstream reference of an image reference served
+// from a Podplane component image mirror, <host>/mirror/<upstream>, where
+// upstream starts with its own registry host, as the platform-components chart
+// renders them, or a bare upstream registry host for charts that take the
+// registry separately. Other values are returned unchanged.
+func UnmirrorImageRef(value string) string {
+	host, rest, ok := strings.Cut(value, "/")
+	if !ok || !isRegistryHost(host) {
+		return value
+	}
+	upstream, ok := strings.CutPrefix(rest, "mirror/")
+	if !ok {
+		return value
+	}
+	upstreamHost, _, hasPath := strings.Cut(upstream, "/")
+	if hasPath && !isRegistryHost(upstreamHost) {
+		return value
+	}
+	// A bare upstream is a registry, such as quay.io, not a tagged image name.
+	if !hasPath && (!strings.Contains(upstreamHost, ".") || strings.Contains(upstreamHost, ":")) {
+		return value
+	}
+	return upstream
+}
+
+// isRegistryHost reports whether the first component of an image reference
+// names a registry host rather than a Docker Hub namespace.
+func isRegistryHost(component string) bool {
+	return strings.ContainsAny(component, ".:") || component == "localhost"
 }
 
 // Transform is one key selector plus optional JSON and protobuf transform chains.
@@ -45,7 +75,7 @@ type JSONTransform func(map[string]any) bool
 type ProtobufTransform func(runtime.Object) bool
 
 // PrefixTransform applies transforms to keys under Prefix whose object kind and
-// API version match the transform metadata.
+// API version match the transform metadata. Empty metadata matches any object.
 type PrefixTransform struct {
 	Prefix             string
 	APIVersion         string
@@ -73,7 +103,7 @@ func (t PrefixTransform) applyJSON(_ string, obj map[string]any) bool {
 	if t.APIPrefix != "" && !strings.HasPrefix(apiVersion, t.APIPrefix) {
 		return false
 	}
-	if obj["kind"] != t.Kind {
+	if t.Kind != "" && obj["kind"] != t.Kind {
 		return false
 	}
 	return applyJSONTransforms(t.JSONTransforms, obj)
@@ -93,7 +123,7 @@ func (t PrefixTransform) applyProtobuf(_ string, obj runtime.Object) bool {
 	if t.APIPrefix != "" && !strings.HasPrefix(apiVersion, t.APIPrefix) {
 		return false
 	}
-	if gvk.Kind != t.Kind {
+	if t.Kind != "" && gvk.Kind != t.Kind {
 		return false
 	}
 	return applyProtobufTransforms(t.ProtobufTransforms, obj)

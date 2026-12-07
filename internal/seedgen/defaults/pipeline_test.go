@@ -6,6 +6,7 @@ package defaults
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -266,18 +267,215 @@ func TestTransformsRemoveSecretsProviderValues(t *testing.T) {
 		t.Fatalf("decode transformed HelmRelease: %v", err)
 	}
 	componentValues := obj["spec"].(map[string]any)["values"].(map[string]any)["platform"].(map[string]any)["components"].(map[string]any)["values"].(map[string]any)
-	operatorCluster := componentValues["podplane-operator"].(map[string]any)["podplane"].(map[string]any)["operator"].(map[string]any)["config"].(map[string]any)["cluster"].(map[string]any)
-	if _, ok := operatorCluster["secrets"]; ok {
-		t.Fatalf("operator secrets provider values were not removed: %s", got)
-	}
 	config := componentValues["podplane-operator"].(map[string]any)["podplane"].(map[string]any)["operator"].(map[string]any)["config"].(map[string]any)
+	if _, ok := config["cluster"]; ok {
+		t.Fatalf("operator cluster identity was not removed: %s", got)
+	}
 	secrets := config["secrets"].(map[string]any)
-	if len(secrets) != 1 || secrets["keyRotation"] != "6h" || operatorCluster["id"] != "cluster" {
+	if len(secrets) != 1 || secrets["keyRotation"] != "6h" {
 		t.Fatalf("bootstrap secrets not cleaned or other config changed: %s", got)
 	}
 	if _, ok := componentValues["secrets-store-csi-provider-openbao"]; ok {
 		t.Fatalf("empty OpenBao provider values were not pruned: %s", got)
 	}
+}
+
+// TestTransformsResetCapturedClusterState checks every record that names the
+// captured cluster's identity or Secrets providers keeps its other settings
+// but loses the operator's cluster block, Zot's registry hostname and bearer
+// auth and storage, the Agent Router trust domain, the providers, their CA
+// certificates, the CA volumes mounted from them, the component image mirror,
+// CoreDNS static records, and ingress domains and listeners.
+func TestTransformsResetCapturedClusterState(t *testing.T) {
+	t.Parallel()
+
+	caVolumes := `"csi":{"volumes":[{"name":"provider-ca-local-fakevault","configMap":{"name":"podplane-secrets-provider-ca-local-fakevault"}},{"name":"extra"}],"volumeMounts":[{"name":"provider-ca-local-fakevault","mountPath":"/var/run/podplane/secrets-providers/local-fakevault"}]}`
+	tests := []struct {
+		name, key, value, want string
+	}{
+		{
+			name:  "platform-components",
+			key:   "/registry/helm.toolkit.fluxcd.io/helmreleases/platform-components/platform-components",
+			value: `{"apiVersion":"helm.toolkit.fluxcd.io/v2","kind":"HelmRelease","spec":{"values":{"platform":{"components":{"imageMirror":{"enabled":true,"hostname":"default-registry.local","prefix":"mirror"},"helmRelease":{"interval":"10m"},"values":{"secrets-store-csi-provider-openbao":{"openbao":{` + caVolumes + `,"enabled":true},"podplane":{"secrets":{"providers":{"local-fakevault":{"caCert":"cert"}}}}},"secrets-store-csi-provider-vault":{"vault":{"csi":{"volumes":[{"name":"provider-ca-team"}]}}},"zot-registry":{"platform":{"zotRegistry":{"registryHostname":"default-registry.local","logLevel":"debug","oidc":{"issuer":"https://oidc.localhost:52440/oidc","audience":"default"},"storage":{"endpoint":"http://10.0.2.2:52439/s3/cache","accessKeyID":"test"}}}},"agent-router":{"platform":{"agentRouter":{"spiffeTrustDomain":"default.k8s.localhost","envoyProxy":{"image":"envoy"}}}},"coredns":{"platform":{"coredns":{"staticRecords":{"host.podplane.internal":["10.0.2.2"]},"replicas":2}}},"envoy-gateway":{"platform":{"envoyGateway":{"ingress":{"enabled":true,"domains":[{"apex":"default.localhost"}]}}}}}}}}}}`,
+			want:  `{"apiVersion":"helm.toolkit.fluxcd.io/v2","kind":"HelmRelease","spec":{"values":{"platform":{"components":{"helmRelease":{"interval":"10m"},"values":{"secrets-store-csi-provider-openbao":{"openbao":{"csi":{"volumes":[{"name":"extra"}]},"enabled":true}},"zot-registry":{"platform":{"zotRegistry":{"logLevel":"debug"}}},"agent-router":{"platform":{"agentRouter":{"envoyProxy":{"image":"envoy"}}}},"coredns":{"platform":{"coredns":{"replicas":2}}},"envoy-gateway":{"platform":{"envoyGateway":{"ingress":{"enabled":true}}}}}}}}}}`,
+		},
+		{
+			name:  "mirrored chart values",
+			key:   "/registry/helm.toolkit.fluxcd.io/helmreleases/platform-secrets-store-csi-provider-openbao/secrets-store-csi-provider-openbao",
+			value: `{"apiVersion":"helm.toolkit.fluxcd.io/v2","kind":"HelmRelease","spec":{"values":{"openbao":{"csi":{"image":{"registry":"default-registry.local/mirror/quay.io","repository":"openbao/openbao-csi-provider"}}},"lvm":{"image":{"registry":"default-registry.local/mirror/registry.k8s.io/"}},"flux2":{"cli":{"image":"default-registry.local/mirror/ghcr.io/fluxcd/flux-cli"}},"app":{"image":{"repository":"default-registry.local/mirror/ghcr.io/podplane/operator"}}}}}`,
+			want:  `{"apiVersion":"helm.toolkit.fluxcd.io/v2","kind":"HelmRelease","spec":{"values":{"openbao":{"csi":{"image":{"registry":"quay.io","repository":"openbao/openbao-csi-provider"}}},"lvm":{"image":{"registry":"registry.k8s.io/"}},"flux2":{"cli":{"image":"ghcr.io/fluxcd/flux-cli"}},"app":{"image":{"repository":"ghcr.io/podplane/operator"}}}}}`,
+		},
+		{
+			name:  "mirrored Envoy Gateway config",
+			key:   "/registry/configmaps/platform-envoy-gateway/envoy-gateway-config",
+			value: `{"apiVersion":"v1","kind":"ConfigMap","data":{"envoy-gateway.yaml":"envoyProxy:\n  provider:\n    kubernetes:\n      envoyDeployment:\n        container:\n          image: default-registry.local/mirror/docker.io/envoyproxy/envoy:distroless-v1.39.1\nprovider:\n  kubernetes:\n    rateLimitDeployment:\n      container:\n        image: docker.io/envoyproxy/ratelimit:0482748e\n    shutdownManager:\n      image: default-registry.local/mirror/docker.io/envoyproxy/gateway:v1.9.2\n  # image: default-registry.local/mirror/docker.io/kept\n"}}`,
+			want:  `{"apiVersion":"v1","kind":"ConfigMap","data":{"envoy-gateway.yaml":"envoyProxy:\n  provider:\n    kubernetes:\n      envoyDeployment:\n        container:\n          image: docker.io/envoyproxy/envoy:distroless-v1.39.1\nprovider:\n  kubernetes:\n    rateLimitDeployment:\n      container:\n        image: docker.io/envoyproxy/ratelimit:0482748e\n    shutdownManager:\n      image: docker.io/envoyproxy/gateway:v1.9.2\n  # image: default-registry.local/mirror/docker.io/kept\n"}}`,
+		},
+		{
+			name:  "mirrored Deployment",
+			key:   "/registry/deployments/platform-fluxcd/helm-controller",
+			value: `{"apiVersion":"apps/v1","kind":"Deployment","spec":{"template":{"spec":{"containers":[{"name":"manager","image":"default-registry.local/mirror/ghcr.io/fluxcd/helm-controller:v1.5.3","args":["--extProcImage=default-registry.local/mirror/docker.io/envoyproxy/ai-gateway-extproc:v1.2.0","--logLevel=info"]}]}}}}`,
+			want:  `{"apiVersion":"apps/v1","kind":"Deployment","spec":{"template":{"spec":{"containers":[{"name":"manager","image":"ghcr.io/fluxcd/helm-controller:v1.5.3","args":["--extProcImage=docker.io/envoyproxy/ai-gateway-extproc:v1.2.0","--logLevel=info"]}]}}}}`,
+		},
+		{
+			name:  "coredns HelmRelease",
+			key:   "/registry/helm.toolkit.fluxcd.io/helmreleases/platform-coredns/coredns",
+			value: `{"apiVersion":"helm.toolkit.fluxcd.io/v2","kind":"HelmRelease","spec":{"values":{"platform":{"coredns":{"staticRecords":{"host.podplane.internal":["10.0.2.2"]}}},"coredns":{"replicaCount":2}}}}`,
+			want:  `{"apiVersion":"helm.toolkit.fluxcd.io/v2","kind":"HelmRelease","spec":{"values":{"coredns":{"replicaCount":2}}}}`,
+		},
+		{
+			name:  "coredns static records",
+			key:   "/registry/configmaps/platform-coredns/platform-coredns-static-records",
+			value: `{"apiVersion":"v1","kind":"ConfigMap","data":{"hosts":"10.0.2.2 host.podplane.internal\n"}}`,
+			want:  `{"apiVersion":"v1","kind":"ConfigMap","data":{"hosts":""}}`,
+		},
+		{
+			name:  "envoy-gateway HelmRelease",
+			key:   "/registry/helm.toolkit.fluxcd.io/helmreleases/platform-envoy-gateway/envoy-gateway",
+			value: `{"apiVersion":"helm.toolkit.fluxcd.io/v2","kind":"HelmRelease","spec":{"values":{"platform":{"envoyGateway":{"ingress":{"enabled":true,"domains":[{"apex":"default.localhost"}]}}}}}}`,
+			want:  `{"apiVersion":"helm.toolkit.fluxcd.io/v2","kind":"HelmRelease","spec":{"values":{"platform":{"envoyGateway":{"ingress":{"enabled":true}}}}}}`,
+		},
+		{
+			name:  "Gateway ingress listeners",
+			key:   "/registry/gateway.networking.k8s.io/gateways/platform-envoy-gateway/platform-envoy-gateway",
+			value: `{"apiVersion":"gateway.networking.k8s.io/v1","kind":"Gateway","spec":{"gatewayClassName":"platform-envoy-gateway","listeners":[{"name":"http","protocol":"HTTP","port":80},{"name":"https-default-localhost","protocol":"HTTPS","hostname":"default.localhost"},{"name":"https-wildcard-default-localhost","protocol":"HTTPS","hostname":"*.default.localhost"}]}}`,
+			want:  `{"apiVersion":"gateway.networking.k8s.io/v1","kind":"Gateway","spec":{"gatewayClassName":"platform-envoy-gateway","listeners":[{"name":"http","protocol":"HTTP","port":80}]}}`,
+		},
+		{
+			name:  "EnvoyProxy ingress certificates",
+			key:   "/registry/gateway.envoyproxy.io/envoyproxies/platform-envoy-gateway/platform-envoy-gateway",
+			value: `{"apiVersion":"gateway.envoyproxy.io/v1alpha1","kind":"EnvoyProxy","spec":{"provider":{"kubernetes":{"envoyDaemonSet":{"patch":{"value":{"spec":{"template":{"spec":{"containers":[{"name":"envoy"},{"name":"podplane-sds","args":["sds","--socket=/var/run/podplane-sds/sds.sock","--node-certificate=default.localhost","--domain-certificate=bundle-a=a.example"]}]}}}}}}}}}}`,
+			want:  `{"apiVersion":"gateway.envoyproxy.io/v1alpha1","kind":"EnvoyProxy","spec":{"provider":{"kubernetes":{"envoyDaemonSet":{"patch":{"value":{"spec":{"template":{"spec":{"containers":[{"name":"envoy"},{"name":"podplane-sds","args":["sds","--socket=/var/run/podplane-sds/sds.sock"]}]}}}}}}}}}}`,
+		},
+		{
+			name:  "zot HelmRelease",
+			key:   "/registry/helm.toolkit.fluxcd.io/helmreleases/platform-zot-registry/zot-registry",
+			value: `{"apiVersion":"helm.toolkit.fluxcd.io/v2","kind":"HelmRelease","spec":{"values":{"platform":{"zotRegistry":{"oidc":{"issuer":"https://oidc.localhost:52440/oidc","audience":"default","certificateAuthority":"cert"},"registryHostname":"default-registry.local","logLevel":"debug","storage":{"endpoint":"http://10.0.2.2:52439/s3/cache","secretAccessKey":"test"}}}}}}`,
+			want:  `{"apiVersion":"helm.toolkit.fluxcd.io/v2","kind":"HelmRelease","spec":{"values":{"platform":{"zotRegistry":{"logLevel":"debug"}}}}}`,
+		},
+		{
+			name:  "zot config",
+			key:   "/registry/configmaps/platform-zot-registry/zot-registry-config",
+			value: `{"apiVersion":"v1","kind":"ConfigMap","data":{"config.json":"{\n  \"http\": {\n    \"auth\": {\n      \"bearer\": {\n        \"oidc\": [{\"issuer\": \"https://oidc.localhost:52440/oidc\", \"audiences\": [\"default\"]}],\n        \"realm\": \"https://default-registry.local/zot/auth/token\",\n        \"service\": \"default-registry.local\"\n      }\n    },\n    \"port\": \"5000\"\n  },\n  \"storage\": {\"rootDirectory\": \"/var/lib/registry\", \"storageDriver\": {\"regionendpoint\": \"http://10.0.2.2:52439/s3/cache\"}}\n}"}}`,
+			want:  `{"apiVersion":"v1","kind":"ConfigMap","data":{"config.json":"{\"http\":{\"port\":\"5000\"},\"storage\":{\"rootDirectory\":\"/var/lib/registry\"}}"}}`,
+		},
+		{
+			name:  "agent-router HelmRelease",
+			key:   "/registry/helm.toolkit.fluxcd.io/helmreleases/platform-agent-router/agent-router",
+			value: `{"apiVersion":"helm.toolkit.fluxcd.io/v2","kind":"HelmRelease","spec":{"values":{"platform":{"agentRouter":{"spiffeTrustDomain":"default.k8s.localhost"}},"ai-gateway-helm":{"controller":{"image":{"repository":"controller"}}}}}}`,
+			want:  `{"apiVersion":"helm.toolkit.fluxcd.io/v2","kind":"HelmRelease","spec":{"values":{"ai-gateway-helm":{"controller":{"image":{"repository":"controller"}}}}}}`,
+		},
+		{
+			name:  "openbao HelmRelease",
+			key:   "/registry/helm.toolkit.fluxcd.io/helmreleases/platform-secrets-store-csi-provider-openbao/secrets-store-csi-provider-openbao",
+			value: `{"apiVersion":"helm.toolkit.fluxcd.io/v2","kind":"HelmRelease","spec":{"interval":"10m","values":{"openbao":{` + caVolumes + `},"podplane":{"secrets":{"providers":{"local-fakevault":{"caCert":"cert"}}}}}}}`,
+			want:  `{"apiVersion":"helm.toolkit.fluxcd.io/v2","kind":"HelmRelease","spec":{"interval":"10m","values":{"openbao":{"csi":{"volumes":[{"name":"extra"}]}}}}}`,
+		},
+		{
+			name:  "operator HelmRelease",
+			key:   "/registry/helm.toolkit.fluxcd.io/helmreleases/platform-podplane-operator/podplane-operator",
+			value: `{"apiVersion":"helm.toolkit.fluxcd.io/v2","kind":"HelmRelease","spec":{"values":{"podplane":{"operator":{"config":{"cluster":{"id":"default","oidc":{"issuerURL":"https://oidc.localhost:52440/oidc"},"spiffe":{"trustDomain":"default.k8s.localhost"}},"workloadCertificates":{"caPath":"/ca"},"secrets":{"defaultProvider":"local-fakevault","keyRotation":"6h","providers":{"local-fakevault":{"caCert":"cert"}}}}}}}}}`,
+			want:  `{"apiVersion":"helm.toolkit.fluxcd.io/v2","kind":"HelmRelease","spec":{"values":{"podplane":{"operator":{"config":{"workloadCertificates":{"caPath":"/ca"},"secrets":{"keyRotation":"6h"}}}}}}}`,
+		},
+		{
+			name:  "operator config",
+			key:   "/registry/configmaps/platform-podplane-operator/platform-podplane-operator-config",
+			value: `{"apiVersion":"v1","kind":"ConfigMap","data":{"config.json":"{\"cluster\":{\"id\":\"default\",\"oidc\":{\"issuer_url\":\"https://oidc.localhost:52440/oidc\"},\"spiffe\":{\"trust_domain\":\"default.k8s.localhost\"}},\"rbac\":{\"namespace_group_bindings\":true},\"secrets\":{\"default_provider\":\"local-fakevault\",\"key_rotation\":\"6h\",\"providers\":{\"local-fakevault\":{\"ca_cert\":\"cert\"}}}}"}}`,
+			want:  `{"apiVersion":"v1","kind":"ConfigMap","data":{"config.json":"{\"rbac\":{\"namespace_group_bindings\":true},\"secrets\":{\"key_rotation\":\"6h\"}}"}}`,
+		},
+		{
+			name:  "CSI provider DaemonSet",
+			key:   "/registry/daemonsets/platform-secrets-store-csi-provider-openbao/platform-secrets-store-csi-provider-openbao-csi-provider",
+			value: `{"apiVersion":"apps/v1","kind":"DaemonSet","spec":{"template":{"spec":{"containers":[{"name":"provider","image":"quay.io/openbao/openbao-csi-provider:2.0.2","volumeMounts":[{"name":"providervol"},{"name":"provider-ca-local-fakevault"}]},{"name":"agent","image":"quay.io/openbao/openbao:2.5.5","volumeMounts":[{"name":"provider-ca-local-fakevault"}]}],"volumes":[{"name":"providervol"},{"name":"provider-ca-local-fakevault"}]}}}}`,
+			want:  `{"apiVersion":"apps/v1","kind":"DaemonSet","spec":{"template":{"spec":{"containers":[{"image":"quay.io/openbao/openbao-csi-provider:2.0.2","name":"provider","volumeMounts":[{"name":"providervol"}]},{"image":"quay.io/openbao/openbao:2.5.5","name":"agent"}],"volumes":[{"name":"providervol"}]}}}}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := Transforms.TransformValue([]byte(tt.key), []byte(tt.value))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !jsonEqual(t, got, []byte(tt.want)) {
+				t.Fatalf("TransformValue =\n%s\nwant\n%s", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestTransformsResetCapturedClusterStateObjects checks the same reset for
+// built-in records stored as Kubernetes protobuf.
+func TestTransformsResetCapturedClusterStateObjects(t *testing.T) {
+	t.Parallel()
+
+	daemonSet := &appsv1.DaemonSet{
+		TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DaemonSet"},
+		Spec: appsv1.DaemonSetSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "provider", Image: "quay.io/openbao/openbao-csi-provider:2.0.2", VolumeMounts: []corev1.VolumeMount{{Name: "providervol"}, {Name: "provider-ca-local-fakevault"}}}},
+			Volumes:    []corev1.Volume{{Name: "provider-ca-local-fakevault"}, {Name: "providervol"}},
+		}}},
+	}
+	if !Transforms.TransformObject("/registry/daemonsets/platform-secrets-store-csi-provider-openbao/platform-secrets-store-csi-provider-openbao-csi-provider", daemonSet) {
+		t.Fatal("TransformObject reported no DaemonSet change")
+	}
+	deployment := &appsv1.Deployment{
+		TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
+		Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{{Name: "init", Image: "default-registry.local/mirror/docker.io/library/busybox:1"}},
+			Containers:     []corev1.Container{{Name: "manager", Image: "default-registry.local/mirror/ghcr.io/fluxcd/helm-controller:v1.5.3", Args: []string{"--extProcImage=default-registry.local/mirror/docker.io/envoyproxy/ai-gateway-extproc:v1.2.0"}}},
+		}}},
+	}
+	if !Transforms.TransformObject("/registry/deployments/platform-fluxcd/helm-controller", deployment) {
+		t.Fatal("TransformObject reported no Deployment change")
+	}
+	deploymentPod := deployment.Spec.Template.Spec
+	if got := []string{deploymentPod.InitContainers[0].Image, deploymentPod.Containers[0].Image, deploymentPod.Containers[0].Args[0]}; !slices.Equal(got, []string{"docker.io/library/busybox:1", "ghcr.io/fluxcd/helm-controller:v1.5.3", "--extProcImage=docker.io/envoyproxy/ai-gateway-extproc:v1.2.0"}) {
+		t.Fatalf("Deployment images = %v", got)
+	}
+
+	podSpec := daemonSet.Spec.Template.Spec
+	if len(podSpec.Volumes) != 1 || podSpec.Volumes[0].Name != "providervol" || len(podSpec.Containers[0].VolumeMounts) != 1 || podSpec.Containers[0].VolumeMounts[0].Name != "providervol" {
+		t.Fatalf("DaemonSet pod spec = %+v", podSpec)
+	}
+
+	configMap := &corev1.ConfigMap{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+		Data:     map[string]string{"config.json": `{"cluster":{"id":"default"},"secrets":{"default_provider":"local-fakevault","key_rotation":"6h","providers":{"local-fakevault":{}}}}`},
+	}
+	if !Transforms.TransformObject("/registry/configmaps/platform-podplane-operator/platform-podplane-operator-config", configMap) {
+		t.Fatal("TransformObject reported no ConfigMap change")
+	}
+	if !jsonEqual(t, []byte(configMap.Data["config.json"]), []byte(`{"secrets":{"key_rotation":"6h"}}`)) {
+		t.Fatalf("operator config = %s", configMap.Data["config.json"])
+	}
+
+	zotConfig := &corev1.ConfigMap{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+		Data:     map[string]string{"config.json": `{"http":{"auth":{"bearer":{"oidc":[{"issuer":"https://oidc.localhost:52440/oidc"}],"service":"default-registry.local"}},"port":"5000"}}`},
+	}
+	if !Transforms.TransformObject("/registry/configmaps/platform-zot-registry/zot-registry-config", zotConfig) {
+		t.Fatal("TransformObject reported no zot ConfigMap change")
+	}
+	if !jsonEqual(t, []byte(zotConfig.Data["config.json"]), []byte(`{"http":{"port":"5000"}}`)) {
+		t.Fatalf("zot config = %s", zotConfig.Data["config.json"])
+	}
+}
+
+// jsonEqual reports whether got and want encode the same JSON value, and
+// fails the test when either is not JSON.
+func jsonEqual(t *testing.T, got, want []byte) bool {
+	t.Helper()
+	var gotValue, wantValue any
+	if err := json.Unmarshal(got, &gotValue); err != nil {
+		t.Fatalf("decode %s: %v", got, err)
+	}
+	if err := json.Unmarshal(want, &wantValue); err != nil {
+		t.Fatalf("decode %s: %v", want, err)
+	}
+	gotJSON, _ := json.Marshal(gotValue)
+	wantJSON, _ := json.Marshal(wantValue)
+	return string(gotJSON) == string(wantJSON)
 }
 
 func TestMinimalTransformsResetPlatformState(t *testing.T) {
