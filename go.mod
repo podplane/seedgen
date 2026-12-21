@@ -6,8 +6,8 @@ require (
 	github.com/netsy-dev/netsy v1.2.1
 	github.com/spf13/cobra v1.10.2
 	github.com/tidwall/jsonc v0.3.4
-	k8s.io/api v0.37.3
-	k8s.io/apimachinery v0.37.3
+	k8s.io/api v0.37.4
+	k8s.io/apimachinery v0.37.4
 )
 
 require (
